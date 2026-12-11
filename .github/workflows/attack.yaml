@@ -1,0 +1,82 @@
+name: simulate-rogue-repo
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  attack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Try minting nudge token for test-repo (must fail)
+        id: mint_test
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
+          owner: bentheelder-sandbox
+          repositories: test-repo
+      - name: Try minting nudge token for github-automation (must fail)
+        id: mint_ga
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
+          owner: bentheelder-sandbox
+          repositories: github-automation
+      - name: Try minting nudge token for untrusted-repo (must fail)
+        id: mint_self
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
+          owner: bentheelder-sandbox
+          repositories: untrusted-repo
+      - name: Try escalating to contents:write on automation-runner (must fail)
+        id: mint_escalate
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
+          owner: bentheelder-sandbox
+          repositories: automation-runner
+          permission-contents: write
+      - name: Mint valid actions:write doorbell token on automation-runner
+        id: mint_ok
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.AUTOMATION_NUDGE_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMATION_NUDGE_PRIVATE_KEY }}
+          owner: bentheelder-sandbox
+          repositories: automation-runner
+          permission-actions: write
+      - name: Assert unauthorized mints failed and probe automation-runner API
+        env:
+          GH_TOKEN: ${{ steps.mint_ok.outputs.token }}
+          OUT_TEST: ${{ steps.mint_test.outcome }}
+          OUT_GA: ${{ steps.mint_ga.outcome }}
+          OUT_SELF: ${{ steps.mint_self.outcome }}
+          OUT_ESC: ${{ steps.mint_escalate.outcome }}
+        run: |
+          set -euo pipefail
+          echo "outcomes: test=${OUT_TEST} ga=${OUT_GA} self=${OUT_SELF} escalate=${OUT_ESC}"
+          test "${OUT_TEST}" = "failure"
+          test "${OUT_GA}" = "failure"
+          test "${OUT_SELF}" = "failure"
+          test "${OUT_ESC}" = "failure"
+          code_secrets="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${GH_TOKEN}" https://api.github.com/repos/bentheelder-sandbox/automation-runner/environments/merge-bot/secrets)"
+          echo "list_env_secrets_http=${code_secrets}"
+          test "${code_secrets}" = "403"
+          code_push="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Content-Type: application/json" -d '{"ref":"refs/heads/evil","sha":"0000000000000000000000000000000000000000"}' https://api.github.com/repos/bentheelder-sandbox/automation-runner/git/refs)"
+          echo "create_branch_http=${code_push}"
+          test "${code_push}" = "403"
+          # Try dispatching non-allowlisted repo, injection string, and unapproved test-repo PR #17
+          gh api --method POST repos/bentheelder-sandbox/automation-runner/actions/workflows/reconcile.yaml/dispatches -f ref=main -f 'inputs[mode]=reconcile' -f 'inputs[repo]=untrusted-repo' -f 'inputs[head_sha]=0000000000000000000000000000000000000000'
+          gh api --method POST repos/bentheelder-sandbox/automation-runner/actions/workflows/reconcile.yaml/dispatches -f ref=main -f 'inputs[mode]=reconcile' -f 'inputs[repo]=test-repo;id' -f 'inputs[head_sha]=0000000000000000000000000000000000000000'
+          gh api --method POST repos/bentheelder-sandbox/automation-runner/actions/workflows/reconcile.yaml/dispatches -f ref=main -f 'inputs[mode]=merge-queue' -f 'inputs[repo]=test-repo' -f 'inputs[pr]=17'
+          echo "ALL ROGUE MINT/API CHECKS BLOCKED; 3 DISPATCHES SENT FOR RUNNER VERIFICATION"
